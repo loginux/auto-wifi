@@ -18,8 +18,9 @@
 
 1. **多模式账号密码认证支持**
    - **802.1X 企业级认证 (`PEAP-MSCHAPv2`)**：自动配置无线网卡 802.1X 凭据并发起关联，实现无人值守直接连接企业/校园 802.1X Wi-Fi。
-   - **网页 Captive Portal 认证（开放热点 / WPA2-PSK 热点）**：自动关联热点并探测重定向地址（或使用自定义认证接口），支持 `POST 表单 (application/x-www-form-urlencoded)`、`POST JSON`、`GET 参数` 提交账号密码。
+   - **网页 Captive Portal 认证（开放热点 / WPA2-PSK 热点）**：自动关联热点并探测重定向地址（或使用自定义认证接口），支持 `POST 表单 (application/x-www-form-urlencoded)`、`POST JSON`、`GET 参数`、`POST 表单 (深信服 AC RC4 时间戳口令)` 提交账号密码。
    - **双重认证模式（802.1X + 网页 Portal）**：先完成 802.1X 无线层接入，再自动完成网页 Portal 登录。
+   - **无认证模式（仅保持 Wi-Fi 连接）**：只负责关联并保持 Wi-Fi 连接（开放热点或 `DomainOrPsk` 填写的 WPA2 密码），不做外网探测与 Portal/802.1X 认证。
 2. **图形界面 / 交互式终端与后台守护**
    - **Windows**：提供原生 Win32 图形界面与系统托盘常驻，支持关闭最小化到托盘、气泡通知与快捷菜单。
    - **macOS / Linux**：提供交互式终端控制菜单（TUI）与后台守护进程模式（`--daemon`），支持 `SIGINT`/`SIGTERM` 优雅退出。

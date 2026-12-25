@@ -22,6 +22,10 @@ struct WifiConnectionState {
 
 namespace wifi {
 
+// Optional diagnostic log sink (receives scan/connection diagnostics)
+using LogSink = std::function<void(const std::wstring&)>;
+void SetLogSink(LogSink sink);
+
 // Query current WLAN interface state
 WifiConnectionState GetConnectionState();
 

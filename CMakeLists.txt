@@ -4,6 +4,11 @@ project(AutoWiFi VERSION 1.2.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Windows MSVC: 静态链接 CRT（/MT），产物不依赖 MSVCP140/VCRUNTIME140 运行库
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 set(SOURCES
     src/main.cpp
     src/gui.cpp
@@ -23,6 +28,11 @@ if(WIN32)
     if(MINGW)
         target_compile_options(auto-wifi PRIVATE -Wall -Wextra -O2 -municode)
         target_link_options(auto-wifi PRIVATE -municode -mwindows -static -static-libgcc -static-libstdc++ -s)
+    elseif(MSVC)
+        # /utf-8: 源码为 UTF-8（含中文字面量）；/EHsc: 标准 C++ 异常处理
+        # app.rc 已内嵌 manifest，/MANIFEST:NO 避免链接器再生成一份导致 CVT1100 资源重复
+        target_compile_options(auto-wifi PRIVATE /utf-8 /EHsc /W3)
+        target_link_options(auto-wifi PRIVATE /MANIFEST:NO)
     endif()
 
     target_link_libraries(auto-wifi PRIVATE

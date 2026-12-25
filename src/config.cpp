@@ -187,7 +187,7 @@ AppConfig LoadConfig() {
 
     cfg.ssid = ReadIniString(path, L"SSID", L"");
     int mode = ReadIniInt(path, L"AuthMode", 0);
-    if (mode < 0 || mode > 3) mode = 0;
+    if (mode < 0 || mode > 4) mode = 0;
     cfg.auth_mode = static_cast<AuthMode>(mode);
 
     cfg.username = ReadIniString(path, L"Username", L"");
@@ -202,12 +202,17 @@ AppConfig LoadConfig() {
     cfg.domain_or_psk = ReadIniString(path, L"DomainOrPsk", L"");
     cfg.portal_url = ReadIniString(path, L"PortalUrl", L"");
 
-    int pmethod = ReadIniInt(path, L"PortalMethod", 0);
-    if (pmethod < 0 || pmethod > 2) pmethod = 0;
+    int pmethod = ReadIniInt(path, L"PortalMethod", static_cast<int>(PortalMethod::SANGFOR_RC4_POST));
+    if (pmethod < 0 || pmethod > 3) pmethod = static_cast<int>(PortalMethod::SANGFOR_RC4_POST);
+    // 旧配置兼容: 深信服门户 URL (/ac_portal/login.php) 配成普通 POST 表单时自动升级为深信服 RC4 模式
+    if (pmethod == static_cast<int>(PortalMethod::POST_FORM) &&
+        cfg.portal_url.find(L"ac_portal/login.php") != std::wstring::npos) {
+        pmethod = static_cast<int>(PortalMethod::SANGFOR_RC4_POST);
+    }
     cfg.portal_method = static_cast<PortalMethod>(pmethod);
 
-    cfg.portal_user_field = ReadIniString(path, L"PortalUserField", L"username");
-    cfg.portal_pass_field = ReadIniString(path, L"PortalPassField", L"password");
+    cfg.portal_user_field = ReadIniString(path, L"PortalUserField", L"userName");
+    cfg.portal_pass_field = ReadIniString(path, L"PortalPassField", L"pwd");
     cfg.portal_extra_params = ReadIniString(path, L"PortalExtraParams", L"");
 
     cfg.auto_connect = ReadIniInt(path, L"AutoConnect", 1) != 0;
@@ -228,7 +233,11 @@ bool SaveConfig(const AppConfig& cfg) {
     WritePrivateProfileStringW(kSectionGeneral, L"AuthMode",
                                std::to_wstring(static_cast<int>(cfg.auth_mode)).c_str(), path.c_str());
     WritePrivateProfileStringW(kSectionGeneral, L"Username", cfg.username.c_str(), path.c_str());
-    WritePrivateProfileStringW(kSectionGeneral, L"PasswordEnc", enc_pwd.c_str(), path.c_str());
+    if (enc_pwd.empty()) {
+        WritePrivateProfileStringW(kSectionGeneral, L"PasswordEnc", nullptr, path.c_str());
+    } else {
+        WritePrivateProfileStringW(kSectionGeneral, L"PasswordEnc", enc_pwd.c_str(), path.c_str());
+    }
     // Remove any plain password key for security
     WritePrivateProfileStringW(kSectionGeneral, L"PlainPassword", nullptr, path.c_str());
 

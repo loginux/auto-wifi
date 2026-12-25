@@ -33,6 +33,10 @@ std::wstring DecryptPassword(const std::wstring& hex_cipher);
 // Current time string [HH:MM:SS]
 std::wstring CurrentTimeStr();
 
+// Diagnostic log file (Windows: %APPDATA%\AutoWiFi\autowifi.log)
+std::wstring GetLogFilePath();
+void AppendLogLine(const std::wstring& message);
+
 // Cross-platform sleep in milliseconds
 void SleepMs(int milliseconds);
 

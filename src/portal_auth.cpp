@@ -12,6 +12,8 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
 #include <cstring>
 #include <sstream>
 #include <vector>
@@ -57,6 +59,81 @@ void ReplaceAll(std::string& str, const std::string& from, const std::string& to
     }
 }
 
+// Reproduces logic_new.js do_encrypt_rc4(src, auth_tag) from the 1.1.1.9 Sangfor portal:
+// RC4 with key = auth_tag (ASCII), XOR each UTF-16 code unit of src with the keystream byte,
+// then format each result with toString(16) (padded to 2 digits only when it is 1 digit).
+std::string Rc4JsHex(const std::wstring& plain, const std::string& key) {
+    std::vector<uint16_t> units;
+    units.reserve(plain.size());
+    for (wchar_t wc : plain) {
+        uint32_t cp = static_cast<uint32_t>(wc);
+#ifdef _WIN32
+        units.push_back(static_cast<uint16_t>(cp));
+#else
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            units.push_back(static_cast<uint16_t>(0xD800 + (cp >> 10)));
+            units.push_back(static_cast<uint16_t>(0xDC00 + (cp & 0x3FF)));
+        } else {
+            units.push_back(static_cast<uint16_t>(cp));
+        }
+#endif
+    }
+
+    unsigned char s[256];
+    for (int i = 0; i < 256; ++i) s[i] = static_cast<unsigned char>(i);
+    int j = 0;
+    const size_t key_len = key.size();
+    for (int i = 0; i < 256; ++i) {
+        j = (j + s[i] + static_cast<unsigned char>(key[i % key_len])) & 0xFF;
+        std::swap(s[i], s[j]);
+    }
+    static const char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(units.size() * 2);
+    int i = 0;
+    j = 0;
+    for (uint16_t u : units) {
+        i = (i + 1) & 0xFF;
+        j = (j + s[i]) & 0xFF;
+        std::swap(s[i], s[j]);
+        unsigned char k = s[(s[i] + s[j]) & 0xFF];
+        uint32_t x = static_cast<uint32_t>(u) ^ static_cast<uint32_t>(k);
+        // JS: temp = x.toString(16); if (temp.length === 1) temp = '0' + temp;
+        char buf[9];
+        int n = 0;
+        do {
+            buf[n++] = kHex[x & 0xF];
+            x >>= 4;
+        } while (x > 0);
+        if (n == 1) out.push_back('0');
+        while (n > 0) out.push_back(buf[--n]);
+    }
+    return out;
+}
+
+std::string CurrentTimeMillisString() {
+    using namespace std::chrono;
+    auto ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    return std::to_string(static_cast<long long>(ms));
+}
+
+// Extract "scheme://host[:port]" from a full URL
+std::string GetUrlOrigin(const std::string& url) {
+    size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return "";
+    size_t start = scheme + 3;
+    size_t slash = url.find('/', start);
+    if (slash == std::string::npos) return url;
+    return url.substr(0, slash);
+}
+
+const char* kPortalBrowserUA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0";
+const wchar_t* kPortalBrowserUAW =
+    L"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0";
+const char* kPortalAcceptLanguage = "zh-CN,zh;q=0.9,zh-TW;q=0.8,zh-HK;q=0.7,en-US;q=0.6,en;q=0.5";
+
 void BuildPortalPayload(const AppConfig& cfg,
                         const std::wstring& target_url,
                         std::string& out_final_url,
@@ -64,8 +141,8 @@ void BuildPortalPayload(const AppConfig& cfg,
                         std::string& out_content_type) {
     std::string user_utf8 = utils::WideToUtf8(cfg.username);
     std::string pass_utf8 = utils::WideToUtf8(cfg.password);
-    std::string user_field = utils::WideToUtf8(cfg.portal_user_field.empty() ? L"username" : cfg.portal_user_field);
-    std::string pass_field = utils::WideToUtf8(cfg.portal_pass_field.empty() ? L"password" : cfg.portal_pass_field);
+    std::string user_field = utils::WideToUtf8(cfg.portal_user_field.empty() ? L"userName" : cfg.portal_user_field);
+    std::string pass_field = utils::WideToUtf8(cfg.portal_pass_field.empty() ? L"pwd" : cfg.portal_pass_field);
     std::string extra_utf8 = utils::WideToUtf8(cfg.portal_extra_params);
 
     std::string url_utf8 = utils::WideToUtf8(target_url);
@@ -112,6 +189,20 @@ void BuildPortalPayload(const AppConfig& cfg,
         }
         js << "}";
         out_post_body = js.str();
+    } else if (cfg.portal_method == PortalMethod::SANGFOR_RC4_POST) {
+        // Sangfor AC portal: pwd = RC4_hex(plain_password, auth_tag), auth_tag = current Unix time in ms.
+        // Field names are fixed by the portal JS (onPwdLogin): userName / pwd / auth_tag / rememberPwd.
+        (void)user_field;
+        (void)pass_field;
+        out_content_type = "application/x-www-form-urlencoded; charset=UTF-8";
+        std::string auth_tag = CurrentTimeMillisString();
+        std::string encrypted_pwd = Rc4JsHex(utils::Trim(cfg.password), auth_tag);
+        out_post_body = "opr=pwdLogin&userName=" + utils::UrlEncode(user_utf8) + "&pwd=" + encrypted_pwd +
+                        "&auth_tag=" + auth_tag + "&rememberPwd=0";
+        if (!extra_utf8.empty()) {
+            if (extra_utf8[0] != '&') out_post_body += "&";
+            out_post_body += extra_utf8;
+        }
     }
 
     out_final_url = url_utf8;
@@ -262,7 +353,10 @@ bool LoginCaptivePortal(const AppConfig& cfg,
         return false;
     }
 
-    ScopedWinHttp hSession(WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AutoWiFi/1.1",
+    const wchar_t* session_ua = (cfg.portal_method == PortalMethod::SANGFOR_RC4_POST)
+                                    ? kPortalBrowserUAW
+                                    : L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AutoWiFi/1.1";
+    ScopedWinHttp hSession(WinHttpOpen(session_ua,
                                        WINHTTP_ACCESS_TYPE_NO_PROXY,
                                        WINHTTP_NO_PROXY_NAME,
                                        WINHTTP_NO_PROXY_BYPASS, 0));
@@ -305,6 +399,18 @@ bool LoginCaptivePortal(const AppConfig& cfg,
     std::wstring headers;
     if (!content_type.empty()) {
         headers = L"Content-Type: " + utils::Utf8ToWide(content_type) + L"\r\n";
+    }
+    if (cfg.portal_method == PortalMethod::SANGFOR_RC4_POST) {
+        bool https = (urlComp.nScheme == INTERNET_SCHEME_HTTPS);
+        std::wstring origin = std::wstring(https ? L"https://" : L"http://") + host;
+        if ((https && urlComp.nPort != 443) || (!https && urlComp.nPort != 80)) {
+            origin += L":" + std::to_wstring(urlComp.nPort);
+        }
+        headers += L"X-Requested-With: XMLHttpRequest\r\n";
+        headers += L"Accept: */*\r\n";
+        headers += L"Accept-Language: " + utils::Utf8ToWide(kPortalAcceptLanguage) + L"\r\n";
+        headers += L"Origin: " + origin + L"\r\n";
+        headers += L"Referer: " + origin + L"/ac_portal/default/pc.html\r\n";
     }
 
     LPCWSTR hdr_ptr = headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str();
@@ -420,11 +526,25 @@ bool LoginCaptivePortal(const AppConfig& cfg,
     if (!content_type.empty()) {
         std::string hdr = "Content-Type: " + content_type;
         headers = curl_slist_append(headers, hdr.c_str());
+    }
+    if (cfg.portal_method == PortalMethod::SANGFOR_RC4_POST) {
+        headers = curl_slist_append(headers, "X-Requested-With: XMLHttpRequest");
+        headers = curl_slist_append(headers, "Accept: */*");
+        headers = curl_slist_append(headers, (std::string("Accept-Language: ") + kPortalAcceptLanguage).c_str());
+        std::string origin = GetUrlOrigin(final_url);
+        if (!origin.empty()) {
+            headers = curl_slist_append(headers, ("Origin: " + origin).c_str());
+            headers = curl_slist_append(headers, ("Referer: " + origin + "/ac_portal/default/pc.html").c_str());
+        }
+    }
+    if (headers) {
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     }
 
     curl_easy_setopt(curl, CURLOPT_URL, final_url.c_str());
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "Mozilla/5.0 AutoWiFi/1.1");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT,
+                     cfg.portal_method == PortalMethod::SANGFOR_RC4_POST ? kPortalBrowserUA
+                                                                         : "Mozilla/5.0 AutoWiFi/1.1");
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 6L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 4L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -508,6 +628,17 @@ bool LoginCaptivePortal(const AppConfig& cfg,
     BuildPortalPayload(cfg, target_url, final_url, post_body, content_type);
 
     std::string cmd = "curl -s -k --max-time 6 ";
+    if (cfg.portal_method == PortalMethod::SANGFOR_RC4_POST) {
+        cmd += "-A " + utils::ShellEscape(kPortalBrowserUA) + " ";
+        cmd += "-H " + utils::ShellEscape("X-Requested-With: XMLHttpRequest") + " ";
+        cmd += "-H " + utils::ShellEscape("Accept: */*") + " ";
+        cmd += "-H " + utils::ShellEscape(std::string("Accept-Language: ") + kPortalAcceptLanguage) + " ";
+        std::string origin = GetUrlOrigin(final_url);
+        if (!origin.empty()) {
+            cmd += "-H " + utils::ShellEscape("Origin: " + origin) + " ";
+            cmd += "-H " + utils::ShellEscape("Referer: " + origin + "/ac_portal/default/pc.html") + " ";
+        }
+    }
     if (cfg.portal_method != PortalMethod::GET_QUERY) {
         cmd += "-X POST -H " + utils::ShellEscape("Content-Type: " + content_type) +
                " --data-raw " + utils::ShellEscape(post_body) + " ";

@@ -120,9 +120,18 @@ bool ExecuteMacConnectAndAuth(const AppConfig& cfg, bool is_auto_check) {
 
     WifiConnectionState wifi_st = wifi::GetConnectionState();
     bool already_on_ssid = (wifi_st.is_connected && wifi_st.current_ssid == cfg.ssid);
+    bool no_auth = (cfg.auth_mode == AuthMode::NONE);
 
     std::wstring redirect_url;
     if (already_on_ssid) {
+        if (no_auth) {
+            PostMacStatus(L"状态: 已连接 [" + cfg.ssid + L"] (信号 " +
+                          std::to_wstring(wifi_st.signal_quality) + L"%) | 无认证模式");
+            if (!is_auto_check) {
+                PostMacLog(L"[正常] 当前已连接至 [" + cfg.ssid + L"]（无认证模式，仅保持 Wi-Fi 连接）");
+            }
+            return true;
+        }
         NetStatus net = portal::CheckInternetState(redirect_url);
         if (net == NetStatus::ONLINE) {
             std::wstring status_msg = L"状态: 已连接 [" + cfg.ssid + L"] (信号 " +
@@ -149,6 +158,9 @@ bool ExecuteMacConnectAndAuth(const AppConfig& cfg, bool is_auto_check) {
             wifi_ok = wifi::ConnectOpenOrPsk(cfg.ssid, L"", true, wifi_msg);
         } else if (cfg.auth_mode == AuthMode::PORTAL_PSK) {
             wifi_ok = wifi::ConnectOpenOrPsk(cfg.ssid, cfg.domain_or_psk, false, wifi_msg);
+        } else if (cfg.auth_mode == AuthMode::NONE) {
+            bool is_open = cfg.domain_or_psk.empty();
+            wifi_ok = wifi::ConnectOpenOrPsk(cfg.ssid, is_open ? L"" : cfg.domain_or_psk, is_open, wifi_msg);
         }
 
         PostMacLog(std::wstring(wifi_ok ? L"[成功] " : L"[失败] ") + wifi_msg);
@@ -156,6 +168,12 @@ bool ExecuteMacConnectAndAuth(const AppConfig& cfg, bool is_auto_check) {
             PostMacStatus(L"状态: Wi-Fi 连接失败 - " + wifi_msg);
             return false;
         }
+    }
+
+    if (no_auth) {
+        PostMacStatus(L"状态: 已连接 [" + cfg.ssid + L"] | 无认证模式（仅保持 Wi-Fi 连接）");
+        PostMacLog(L"[完成] 无认证模式：已关联 Wi-Fi，不进行认证处理");
+        return true;
     }
 
     bool need_portal = (cfg.auth_mode == AuthMode::PORTAL_OPEN ||
@@ -354,7 +372,8 @@ NSBox* MakeSeparator(CGFloat y, CGFloat width) {
         @"802.1X 企业级认证 (PEAP-MSCHAPv2 账号密码连接)",
         @"网页 Portal 认证 (开放热点 + 网页账号密码登录)",
         @"网页 Portal 认证 (WPA2密码连接 + 网页账号密码登录)",
-        @"双重认证 (802.1X 企业认证 + 网页 Portal 登录)"
+        @"双重认证 (802.1X 企业认证 + 网页 Portal 登录)",
+        @"无认证 (仅保持 Wi-Fi 连接，不处理认证)"
     ]];
     self.popupAuthMode.target = self;
     self.popupAuthMode.action = @selector(onAuthModeChanged:);
@@ -395,16 +414,17 @@ NSBox* MakeSeparator(CGFloat y, CGFloat width) {
     [self.popupPortalMethod addItemsWithTitles:@[
         @"POST 表单 (urlencoded)",
         @"POST JSON",
-        @"GET 查询参数"
+        @"GET 查询参数",
+        @"POST 表单 (深信服RC4)"
     ]];
     [content addSubview:self.popupPortalMethod];
 
     [content addSubview:MakeLabel(@"账号字段:", NSMakeRect(326, 284, 64, 22))];
-    self.editUserField = MakeInput(@"username", NSMakeRect(390, 280, 68, 24));
+    self.editUserField = MakeInput(@"userName", NSMakeRect(390, 280, 68, 24));
     [content addSubview:self.editUserField];
 
     [content addSubview:MakeLabel(@"密码字段:", NSMakeRect(466, 284, 64, 22))];
-    self.editPassField = MakeInput(@"password", NSMakeRect(530, 280, 46, 24));
+    self.editPassField = MakeInput(@"pwd", NSMakeRect(530, 280, 46, 24));
     [content addSubview:self.editPassField];
 
     [content addSubview:MakeLabel(@"附加请求参数:", NSMakeRect(24, 318, 125, 22))];
@@ -475,7 +495,10 @@ NSBox* MakeSeparator(CGFloat y, CGFloat width) {
                        mode == AuthMode::PORTAL_PSK ||
                        mode == AuthMode::ENT_PLUS_PORTAL);
 
-    if (mode == AuthMode::PORTAL_PSK) {
+    if (mode == AuthMode::NONE) {
+        self.lblDomainOrPsk.stringValue = @"Wi-Fi密码(选填):";
+        self.editDomainOrPsk.enabled = YES;
+    } else if (mode == AuthMode::PORTAL_PSK) {
         self.lblDomainOrPsk.stringValue = @"Wi-Fi连接密码:";
         self.editDomainOrPsk.enabled = YES;
     } else if (mode == AuthMode::PORTAL_OPEN) {
@@ -524,7 +547,7 @@ NSBox* MakeSeparator(CGFloat y, CGFloat width) {
     cfg.ssid = raw_ssid;
 
     NSInteger mode_idx = [self.popupAuthMode indexOfSelectedItem];
-    if (mode_idx < 0 || mode_idx > 3) mode_idx = 0;
+    if (mode_idx < 0 || mode_idx > 4) mode_idx = 0;
     cfg.auth_mode = static_cast<AuthMode>(mode_idx);
 
     cfg.username = FromNS(self.editUsername.stringValue);
@@ -539,13 +562,13 @@ NSBox* MakeSeparator(CGFloat y, CGFloat width) {
 
     cfg.portal_url = FromNS(self.editPortalUrl.stringValue);
     NSInteger pm_idx = [self.popupPortalMethod indexOfSelectedItem];
-    if (pm_idx < 0 || pm_idx > 2) pm_idx = 0;
+    if (pm_idx < 0 || pm_idx > 3) pm_idx = static_cast<NSInteger>(PortalMethod::SANGFOR_RC4_POST);
     cfg.portal_method = static_cast<PortalMethod>(pm_idx);
 
     cfg.portal_user_field = FromNS(self.editUserField.stringValue);
-    if (cfg.portal_user_field.empty()) cfg.portal_user_field = L"username";
+    if (cfg.portal_user_field.empty()) cfg.portal_user_field = L"userName";
     cfg.portal_pass_field = FromNS(self.editPassField.stringValue);
-    if (cfg.portal_pass_field.empty()) cfg.portal_pass_field = L"password";
+    if (cfg.portal_pass_field.empty()) cfg.portal_pass_field = L"pwd";
     cfg.portal_extra_params = FromNS(self.editExtraParams.stringValue);
 
     cfg.auto_connect = (self.chkAutoConnect.state == NSControlStateValueOn);
@@ -592,6 +615,7 @@ NSBox* MakeSeparator(CGFloat y, CGFloat width) {
 - (void)applicationDidFinishLaunching:(NSNotification*)notification {
     (void)notification;
     g_mac.delegate = self;
+    wifi::SetLogSink([](const std::wstring& msg) { PostMacLog(msg); });
 
     [self setupMainMenu];
     [self setupStatusBarItem];
@@ -627,11 +651,14 @@ NSBox* MakeSeparator(CGFloat y, CGFloat width) {
     [self onScanClicked:nil];
     [self onTestNetClicked:nil];
 
+    // 注意: 必须先释放 cfg_mutex 再调用 onConnectClicked（其内部会再次加锁，重入会死锁）
+    bool should_auto_connect = false;
     {
         std::lock_guard<std::mutex> lk(g_mac.cfg_mutex);
-        if (g_mac.config.auto_connect && !g_mac.config.ssid.empty()) {
-            [self onConnectClicked:nil];
-        }
+        should_auto_connect = g_mac.config.auto_connect && !g_mac.config.ssid.empty();
+    }
+    if (should_auto_connect) {
+        [self onConnectClicked:nil];
     }
 
     g_mac.monitor_thread = std::thread(MacMonitorLoop);
@@ -824,6 +851,7 @@ NSBox* MakeSeparator(CGFloat y, CGFloat width) {
 @end
 
 int RunConnectOnceCli() {
+    wifi::SetLogSink([](const std::wstring& msg) { PostMacLog(msg); });
     AppConfig cfg = config::LoadConfig();
     if (cfg.ssid.empty()) {
         return 2;
@@ -833,6 +861,7 @@ int RunConnectOnceCli() {
 }
 
 int RunPosixApp(int argc, char* argv[]) {
+    wifi::SetLogSink([](const std::wstring& msg) { PostMacLog(msg); });
     bool start_minimized = false;
 
     for (int i = 1; i < argc; ++i) {

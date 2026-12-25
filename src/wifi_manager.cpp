@@ -14,9 +14,37 @@
 
 #include <algorithm>
 #include <map>
+#include <mutex>
 #include <sstream>
 
 namespace wifi {
+
+namespace {
+
+std::mutex g_log_mutex;
+LogSink g_log_sink;
+
+}  // namespace
+
+void SetLogSink(LogSink sink) {
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    g_log_sink = std::move(sink);
+}
+
+namespace {
+
+void DiagLog(const std::wstring& message) {
+    LogSink sink;
+    {
+        std::lock_guard<std::mutex> lk(g_log_mutex);
+        sink = g_log_sink;
+    }
+    if (sink) {
+        sink(L"[WiFi诊断] " + message);
+    }
+}
+
+}  // namespace
 
 #ifdef _WIN32
 
@@ -24,9 +52,11 @@ namespace {
 
 struct ScopedWlanHandle {
     HANDLE handle = nullptr;
+    DWORD open_status = ERROR_SUCCESS;
+    DWORD negotiated_version = 0;
     ScopedWlanHandle() {
-        DWORD negotiated = 0;
-        if (WlanOpenHandle(2, nullptr, &negotiated, &handle) != ERROR_SUCCESS) {
+        open_status = WlanOpenHandle(2, nullptr, &negotiated_version, &handle);
+        if (open_status != ERROR_SUCCESS) {
             handle = nullptr;
         }
     }
@@ -35,6 +65,139 @@ struct ScopedWlanHandle {
     }
     bool valid() const { return handle != nullptr; }
 };
+
+std::wstring FormatWinError(DWORD code) {
+    if (code == ERROR_SUCCESS) {
+        return L"0 (ERROR_SUCCESS)";
+    }
+    wchar_t* msg = nullptr;
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                                 FORMAT_MESSAGE_IGNORE_INSERTS,
+                             nullptr, code, 0, reinterpret_cast<LPWSTR>(&msg), 0, nullptr);
+    std::wstring text;
+    if (n > 0 && msg) {
+        text.assign(msg, n);
+        LocalFree(msg);
+        while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n' || text.back() == L' ')) {
+            text.pop_back();
+        }
+    }
+    std::wostringstream ss;
+    ss << code << L" (0x" << std::hex << std::uppercase << code << L")";
+    if (!text.empty()) ss << L" " << text;
+    return ss.str();
+}
+
+std::wstring RegReadString(HKEY root, const std::wstring& subkey, const wchar_t* value_name) {
+    DWORD type = 0;
+    DWORD size = 0;
+    if (RegGetValueW(root, subkey.c_str(), value_name, RRF_RT_REG_SZ, &type, nullptr, &size) != ERROR_SUCCESS ||
+        size == 0) {
+        return L"<未设置>";
+    }
+    std::wstring data(size / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(root, subkey.c_str(), value_name, RRF_RT_REG_SZ, &type, &data[0], &size) != ERROR_SUCCESS) {
+        return L"<读取失败>";
+    }
+    while (!data.empty() && data.back() == L'\0') data.pop_back();
+    return data.empty() ? L"<空>" : data;
+}
+
+std::wstring RegReadDword(HKEY root, const std::wstring& subkey, const wchar_t* value_name) {
+    DWORD type = 0;
+    DWORD data = 0;
+    DWORD size = sizeof(data);
+    if (RegGetValueW(root, subkey.c_str(), value_name, RRF_RT_REG_DWORD, &type, &data, &size) != ERROR_SUCCESS) {
+        return L"?";
+    }
+    return std::to_wstring(data);
+}
+
+int ParseDecimalInt(const std::wstring& s) {
+    int v = 0;
+    for (wchar_t c : s) {
+        if (c < L'0' || c > L'9') break;
+        v = v * 10 + static_cast<int>(c - L'0');
+    }
+    return v;
+}
+
+void LogEnvironmentInfo() {
+    const std::wstring kCurrentVersion = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    std::wstring product = RegReadString(HKEY_LOCAL_MACHINE, kCurrentVersion, L"ProductName");
+    std::wstring display = RegReadString(HKEY_LOCAL_MACHINE, kCurrentVersion, L"DisplayVersion");
+    std::wstring build = RegReadString(HKEY_LOCAL_MACHINE, kCurrentVersion, L"CurrentBuildNumber");
+    std::wstring ubr = RegReadDword(HKEY_LOCAL_MACHINE, kCurrentVersion, L"UBR");
+    DiagLog(L"系统=" + product + L" 版本=" + display + L" 构建=" + build + L"." + ubr);
+
+    const std::wstring kLoc =
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location";
+    std::wstring hklm_loc = RegReadString(HKEY_LOCAL_MACHINE, kLoc, L"Value");
+    std::wstring hklm_np = RegReadString(HKEY_LOCAL_MACHINE, kLoc + L"\\NonPackaged", L"Value");
+    std::wstring hkcu_loc = RegReadString(HKEY_CURRENT_USER, kLoc, L"Value");
+    std::wstring hkcu_np = RegReadString(HKEY_CURRENT_USER, kLoc + L"\\NonPackaged", L"Value");
+    DiagLog(L"定位许可: HKLM.location=" + hklm_loc + L", HKLM.NonPackaged=" + hklm_np +
+            L", HKCU.location=" + hkcu_loc + L", HKCU.NonPackaged=" + hkcu_np);
+    if (ParseDecimalInt(build) >= 26100 &&
+        (hklm_loc != L"Allow" || hkcu_loc != L"Allow" || hkcu_np != L"Allow")) {
+        DiagLog(L"警告: Win11 24H2+ 的 Wi-Fi 扫描/读取当前连接需要定位权限（否则 wlanapi 返回 ERROR_ACCESS_DENIED）。"
+                L"请到 设置 -> 隐私和安全性 -> 定位 开启：定位服务、让应用访问你的位置、让桌面应用访问你的位置");
+    }
+}
+
+std::wstring GuidToString(const GUID& g) {
+    wchar_t buf[64] = {0};
+    swprintf(buf, 64, L"{%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", g.Data1, g.Data2, g.Data3,
+             g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3], g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
+    return buf;
+}
+
+const wchar_t* InterfaceStateName(WLAN_INTERFACE_STATE state) {
+    switch (state) {
+        case wlan_interface_state_not_ready: return L"未就绪";
+        case wlan_interface_state_connected: return L"已连接";
+        case wlan_interface_state_ad_hoc_network_formed: return L"AdHoc";
+        case wlan_interface_state_disconnecting: return L"断开中";
+        case wlan_interface_state_disconnected: return L"已断开";
+        case wlan_interface_state_associating: return L"关联中";
+        case wlan_interface_state_discovering: return L"发现中";
+        case wlan_interface_state_authenticating: return L"认证中";
+        default: return L"未知状态";
+    }
+}
+
+std::wstring AuthAlgName(DWORD alg) {
+    switch (alg) {
+        case DOT11_AUTH_ALGO_80211_OPEN: return L"开放(OPEN)";
+        case DOT11_AUTH_ALGO_80211_SHARED_KEY: return L"共享密钥(SHARED_KEY)";
+        case DOT11_AUTH_ALGO_WPA: return L"WPA-企业";
+        case DOT11_AUTH_ALGO_WPA_PSK: return L"WPA-个人";
+        case DOT11_AUTH_ALGO_WPA_NONE: return L"WPA-NONE";
+        case DOT11_AUTH_ALGO_RSNA: return L"WPA2-企业(RSNA)";
+        case DOT11_AUTH_ALGO_RSNA_PSK: return L"WPA2-个人(RSNA_PSK)";
+        default: return L"算法#" + std::to_wstring(alg);
+    }
+}
+
+void LogRadioState(HANDLE wlan, const GUID& if_guid) {
+    WLAN_RADIO_STATE* radio = nullptr;
+    DWORD size = 0;
+    WLAN_OPCODE_VALUE_TYPE opcode_type;
+    DWORD err = WlanQueryInterface(wlan, &if_guid, wlan_intf_opcode_radio_state, nullptr, &size,
+                                   reinterpret_cast<PVOID*>(&radio), &opcode_type);
+    if (err != ERROR_SUCCESS || !radio) {
+        DiagLog(L"  读取无线电状态失败: " + FormatWinError(err));
+        return;
+    }
+    for (DWORD i = 0; i < radio->dwNumberOfPhys && i < WLAN_MAX_PHY_INDEX; ++i) {
+        const WLAN_PHY_RADIO_STATE& phy = radio->PhyRadioState[i];
+        DiagLog(L"  PHY[" + std::to_wstring(phy.dwPhyIndex) + L"] 软件射频=" +
+                (phy.dot11SoftwareRadioState == dot11_radio_state_on ? L"开" : L"关") +
+                L" 硬件射频=" +
+                (phy.dot11HardwareRadioState == dot11_radio_state_on ? L"开" : L"关"));
+    }
+    WlanFreeMemory(radio);
+}
 
 std::wstring SsidToWide(const DOT11_SSID& ssid) {
     if (ssid.uSSIDLength == 0 || ssid.uSSIDLength > DOT11_SSID_MAX_LENGTH) {
@@ -280,32 +443,83 @@ WifiConnectionState GetConnectionState() {
 
 std::vector<WifiNetworkInfo> ScanNetworks(bool trigger_active_scan) {
     std::vector<WifiNetworkInfo> results;
+    DiagLog(L"=== 开始 Wi-Fi 扫描 (主动=" + std::wstring(trigger_active_scan ? L"是" : L"否") + L") ===");
+    LogEnvironmentInfo();
+
     ScopedWlanHandle wlan;
-    if (!wlan.valid()) return results;
+    if (!wlan.valid()) {
+        DiagLog(L"WlanOpenHandle 失败: " + FormatWinError(wlan.open_status));
+        return results;
+    }
+    DiagLog(L"WlanOpenHandle 成功, 协商版本=" + std::to_wstring(wlan.negotiated_version));
 
     PWLAN_INTERFACE_INFO_LIST pIfList = nullptr;
-    if (WlanEnumInterfaces(wlan.handle, nullptr, &pIfList) != ERROR_SUCCESS || !pIfList) {
+    DWORD enum_err = WlanEnumInterfaces(wlan.handle, nullptr, &pIfList);
+    if (enum_err != ERROR_SUCCESS || !pIfList) {
+        DiagLog(L"WlanEnumInterfaces 失败: " + FormatWinError(enum_err));
+        if (pIfList) WlanFreeMemory(pIfList);
         return results;
     }
 
+    DiagLog(L"WlanEnumInterfaces 成功, 接口数=" + std::to_wstring(pIfList->dwNumberOfItems));
+    for (DWORD i = 0; i < pIfList->dwNumberOfItems; ++i) {
+        const WLAN_INTERFACE_INFO& info = pIfList->InterfaceInfo[i];
+        std::wostringstream oss;
+        oss << L"  接口[" << i << L"] 描述=" << info.strInterfaceDescription
+            << L" GUID=" << GuidToString(info.InterfaceGuid)
+            << L" 状态=" << InterfaceStateName(info.isState) << L"(" << static_cast<int>(info.isState) << L")";
+        DiagLog(oss.str());
+    }
+
     if (pIfList->dwNumberOfItems == 0) {
+        DiagLog(L"未枚举到任何无线网卡接口");
         WlanFreeMemory(pIfList);
         return results;
     }
 
     GUID ifGuid = pIfList->InterfaceInfo[0].InterfaceGuid;
+    LogRadioState(wlan.handle, ifGuid);
+    WlanFreeMemory(pIfList);
+
     if (trigger_active_scan) {
-        WlanScan(wlan.handle, &ifGuid, nullptr, nullptr, nullptr);
+        DiagLog(L"正在调用 WlanScan ...");
+        DWORD scan_err = WlanScan(wlan.handle, &ifGuid, nullptr, nullptr, nullptr);
+        std::wstring scan_msg = L"WlanScan 返回: " + FormatWinError(scan_err);
+        if (scan_err == ERROR_ACCESS_DENIED) {
+            scan_msg += L" [权限不足: 请开启定位服务及“让桌面应用访问你的位置”(Win11 24H2+)]";
+        }
+        DiagLog(scan_msg);
         utils::SleepMs(650);
+        DiagLog(L"WlanScan 已等待 650ms");
     }
 
     PWLAN_AVAILABLE_NETWORK_LIST pNetList = nullptr;
-    if (WlanGetAvailableNetworkList(wlan.handle, &ifGuid, 0, nullptr, &pNetList) == ERROR_SUCCESS && pNetList) {
+    DWORD list_err = WlanGetAvailableNetworkList(wlan.handle, &ifGuid, 0, nullptr, &pNetList);
+    if (list_err != ERROR_SUCCESS || !pNetList) {
+        std::wstring msg = L"WlanGetAvailableNetworkList 失败: " + FormatWinError(list_err);
+        if (list_err == ERROR_ACCESS_DENIED) {
+            msg += L" [权限不足: 请开启定位服务及“让桌面应用访问你的位置”(Win11 24H2+)]";
+        }
+        DiagLog(msg);
+        if (pNetList) WlanFreeMemory(pNetList);
+    } else {
+        DiagLog(L"WlanGetAvailableNetworkList 成功, 原始条目数=" + std::to_wstring(pNetList->dwNumberOfItems));
         std::map<std::wstring, WifiNetworkInfo> best_by_ssid;
+        DWORD empty_ssid_count = 0;
         for (DWORD i = 0; i < pNetList->dwNumberOfItems; ++i) {
             const WLAN_AVAILABLE_NETWORK& net = pNetList->Network[i];
             std::wstring ssid = SsidToWide(net.dot11Ssid);
-            if (ssid.empty()) continue;
+            std::string raw_ssid(reinterpret_cast<const char*>(net.dot11Ssid.ucSSID),
+                                 net.dot11Ssid.uSSIDLength);
+            DiagLog(L"  网络[" + std::to_wstring(i) + L"] SSID=\"" + ssid + L"\" 原始HEX=" +
+                    utils::StringToHex(raw_ssid) + L" 信号=" + std::to_wstring(net.wlanSignalQuality) +
+                    L"% 加密=" + (net.bSecurityEnabled ? L"是" : L"否") +
+                    L" 认证=" + AuthAlgName(net.dot11DefaultAuthAlgorithm) +
+                    L" flags=" + std::to_wstring(net.dwFlags));
+            if (ssid.empty()) {
+                ++empty_ssid_count;
+                continue;
+            }
 
             WifiNetworkInfo info;
             info.ssid = ssid;
@@ -347,10 +561,28 @@ std::vector<WifiNetworkInfo> ScanNetworks(bool trigger_active_scan) {
         std::sort(results.begin(), results.end(), [](const WifiNetworkInfo& a, const WifiNetworkInfo& b) {
             return a.signal_quality > b.signal_quality;
         });
+        DiagLog(L"跳过空 SSID 条目数=" + std::to_wstring(empty_ssid_count) +
+                L", 去重后有效网络数=" + std::to_wstring(results.size()));
         WlanFreeMemory(pNetList);
     }
 
-    WlanFreeMemory(pIfList);
+    // 额外读取 BSS 列表用于诊断：不受“可用网络”过滤逻辑影响
+    PWLAN_BSS_LIST pBssList = nullptr;
+    DWORD bss_err = WlanGetNetworkBssList(wlan.handle, &ifGuid, nullptr, dot11_BSS_type_any, FALSE, nullptr,
+                                          &pBssList);
+    if (bss_err != ERROR_SUCCESS || !pBssList) {
+        std::wstring msg = L"WlanGetNetworkBssList 失败: " + FormatWinError(bss_err);
+        if (bss_err == ERROR_ACCESS_DENIED) {
+            msg += L" [权限不足: 请开启定位服务及“让桌面应用访问你的位置”(Win11 24H2+)]";
+        }
+        DiagLog(msg);
+        if (pBssList) WlanFreeMemory(pBssList);
+    } else {
+        DiagLog(L"WlanGetNetworkBssList 成功, BSS 条目数=" + std::to_wstring(pBssList->dwNumberOfItems));
+        WlanFreeMemory(pBssList);
+    }
+
+    DiagLog(L"=== 扫描结束, 返回网络数=" + std::to_wstring(results.size()) + L" ===");
     return results;
 }
 

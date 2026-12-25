@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 #include <wincrypt.h>
+#include <shlobj.h>
 #else
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <ctime>
 #include <iomanip>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <thread>
@@ -331,6 +333,58 @@ void SleepMs(int milliseconds) {
     std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
 #endif
 }
+
+#ifdef _WIN32
+
+static std::mutex g_log_file_mutex;
+static std::wstring g_log_file_path;
+
+static std::wstring BuildLogFilePath() {
+    wchar_t appdata[MAX_PATH] = {0};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata))) {
+        std::wstring dir = std::wstring(appdata) + L"\\AutoWiFi";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir + L"\\autowifi.log";
+    }
+    return L"autowifi.log";
+}
+
+std::wstring GetLogFilePath() {
+    std::lock_guard<std::mutex> lk(g_log_file_mutex);
+    if (g_log_file_path.empty()) g_log_file_path = BuildLogFilePath();
+    return g_log_file_path;
+}
+
+void AppendLogLine(const std::wstring& message) {
+    std::lock_guard<std::mutex> lk(g_log_file_mutex);
+    if (g_log_file_path.empty()) g_log_file_path = BuildLogFilePath();
+    const std::wstring& path = g_log_file_path;
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) && fad.nFileSizeHigh == 0 &&
+        fad.nFileSizeLow > 2u * 1024u * 1024u) {
+        std::wstring old_path = path + L".old";
+        DeleteFileW(old_path.c_str());
+        MoveFileW(path.c_str(), old_path.c_str());
+    }
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::wstring line = CurrentTimeStr() + L" " + message + L"\r\n";
+    std::string utf8 = WideToUtf8(line);
+    DWORD written = 0;
+    WriteFile(h, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+    CloseHandle(h);
+}
+
+#else
+
+std::wstring GetLogFilePath() {
+    return L"";
+}
+
+void AppendLogLine(const std::wstring& /*message*/) {}
+
+#endif
 
 #ifndef _WIN32
 
