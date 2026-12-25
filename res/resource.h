@@ -31,6 +31,8 @@
 #define IDC_EDIT_LOG            1022
 #define IDC_LBL_STATUS          1023
 #define IDC_BTN_CLEAR_PWD       1024
+#define IDC_BTN_COPY_IP         1025
+#define IDC_EDIT_WLAN_IP        1026
 
 // System Tray & Custom Messages
 #define WM_TRAYICON             (WM_USER + 100)

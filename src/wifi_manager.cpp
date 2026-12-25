@@ -5,8 +5,11 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <wlanapi.h>
+#include <iphlpapi.h>
 #else
 #include <unistd.h>
 #include <fstream>
@@ -439,6 +442,57 @@ WifiConnectionState GetConnectionState() {
 
     WlanFreeMemory(pIfList);
     return state;
+}
+
+std::wstring GetWlanIpAddress() {
+    WifiConnectionState st = GetConnectionState();
+    std::wstring target_name = st.adapter_name;
+
+    ULONG size = 16 * 1024;
+    std::vector<unsigned char> buf;
+    ULONG ret = ERROR_BUFFER_OVERFLOW;
+    PIP_ADAPTER_ADDRESSES addrs = nullptr;
+    for (int attempt = 0; attempt < 3 && ret == ERROR_BUFFER_OVERFLOW; ++attempt) {
+        buf.resize(size);
+        addrs = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buf.data());
+        ret = GetAdaptersAddresses(AF_INET,
+                                   GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                   nullptr, addrs, &size);
+        if (ret == ERROR_BUFFER_OVERFLOW) {
+            size *= 2;
+        }
+    }
+    if (ret != NO_ERROR || !addrs) {
+        return L"";
+    }
+
+    std::wstring matched_ip;
+    std::wstring any_wifi_ip;
+    for (PIP_ADAPTER_ADDRESSES a = addrs; a != nullptr; a = a->Next) {
+        if (a->IfType != IF_TYPE_IEEE80211) continue;
+        if (a->OperStatus != IfOperStatusUp) continue;
+
+        std::wstring ip;
+        for (PIP_ADAPTER_UNICAST_ADDRESS u = a->FirstUnicastAddress; u != nullptr; u = u->Next) {
+            if (!u->Address.lpSockaddr || u->Address.lpSockaddr->sa_family != AF_INET) continue;
+            const sockaddr_in* sin = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+            const unsigned char* b = reinterpret_cast<const unsigned char*>(&sin->sin_addr);
+            wchar_t tmp[32];
+            swprintf(tmp, 32, L"%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+            if (!ip.empty()) ip += L", ";
+            ip += tmp;
+        }
+        if (ip.empty()) continue;
+
+        if (!target_name.empty() && (target_name == a->Description || target_name == a->FriendlyName)) {
+            matched_ip = ip;
+            break;
+        }
+        if (any_wifi_ip.empty()) {
+            any_wifi_ip = ip;
+        }
+    }
+    return !matched_ip.empty() ? matched_ip : any_wifi_ip;
 }
 
 std::vector<WifiNetworkInfo> ScanNetworks(bool trigger_active_scan) {

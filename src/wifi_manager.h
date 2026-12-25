@@ -54,4 +54,9 @@ bool IsMacLocationPermissionDenied();
 void OpenMacLocationSettings();
 #endif
 
+#ifdef _WIN32
+// Query IPv4 address(es) of the WLAN adapter (comma separated; empty if unavailable)
+std::wstring GetWlanIpAddress();
+#endif
+
 }  // namespace wifi

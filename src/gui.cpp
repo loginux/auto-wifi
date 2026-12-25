@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -39,7 +40,7 @@ namespace {
 const wchar_t* kWindowClassName = L"AutoWiFiMainWindowClass";
 const wchar_t* kWindowTitle = L"AutoWiFi - Windows 自动认证连接助手 (802.1X & Portal)";
 const int kDesignWidth = 596;
-const int kDesignHeight = 696;
+const int kDesignHeight = 730;
 
 struct AppState {
     HINSTANCE hInst = nullptr;
@@ -80,6 +81,8 @@ struct AppState {
 
     HWND hEditLog = nullptr;
     HWND hLblStatus = nullptr;
+    HWND hEditWlanIp = nullptr;
+    std::wstring wlan_ip;
 
     // Threading & synchronization
     std::mutex cfg_mutex;
@@ -169,6 +172,43 @@ std::wstring GetControlText(HWND hCtrl) {
     std::wstring s(len, L'\0');
     GetWindowTextW(hCtrl, &s[0], len + 1);
     return utils::Trim(s);
+}
+
+void RefreshWlanIpDisplay() {
+    if (!g_app.hEditWlanIp) return;
+    std::wstring ip = wifi::GetWlanIpAddress();
+    g_app.wlan_ip = ip;
+    std::wstring display = ip.empty() ? L"未获取到 IP" : ip;
+    if (GetControlText(g_app.hEditWlanIp) != display) {
+        SetWindowTextW(g_app.hEditWlanIp, display.c_str());
+    }
+}
+
+bool CopyTextToClipboard(HWND hWnd, const std::wstring& text) {
+    if (text.empty()) return false;
+    if (!OpenClipboard(hWnd)) return false;
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!hMem) {
+        CloseClipboard();
+        return false;
+    }
+    void* p = GlobalLock(hMem);
+    if (!p) {
+        GlobalFree(hMem);
+        CloseClipboard();
+        return false;
+    }
+    memcpy(p, text.c_str(), bytes);
+    GlobalUnlock(hMem);
+    if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+        GlobalFree(hMem);
+        CloseClipboard();
+        return false;
+    }
+    CloseClipboard();
+    return true;
 }
 
 // 已保存的密码不在界面回显：密码框始终为空，用灰色提示区分是否已保存
@@ -674,15 +714,22 @@ void CreateGuiControls(HWND hWnd) {
     g_app.hBtnClearLog = CreateCtrl(L"BUTTON", L"清空日志", BS_PUSHBUTTON | WS_TABSTOP,
                                     482, 424, 84, 34, hWnd, IDC_BTN_CLEAR_LOG);
 
+    // WLAN IP row with copy button
+    CreateCtrl(L"STATIC", L"WLAN IP:", 0, 16, 472, 68, 22, hWnd, 0);
+    g_app.hEditWlanIp = CreateCtrl(L"EDIT", L"未获取到 IP", ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP,
+                                   88, 468, 360, 24, hWnd, IDC_EDIT_WLAN_IP, WS_EX_CLIENTEDGE);
+    CreateCtrl(L"BUTTON", L"复制 IP", BS_PUSHBUTTON | WS_TABSTOP,
+               458, 467, 92, 26, hWnd, IDC_BTN_COPY_IP);
+
     // Log Output
-    CreateCtrl(L"BUTTON", L"运行日志", BS_GROUPBOX, 14, 466, 552, 156, hWnd, 0);
+    CreateCtrl(L"BUTTON", L"运行日志", BS_GROUPBOX, 14, 500, 552, 156, hWnd, 0);
     g_app.hEditLog = CreateCtrl(L"EDIT", L"",
                                 ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL,
-                                24, 488, 532, 124, hWnd, IDC_EDIT_LOG, WS_EX_CLIENTEDGE);
+                                24, 522, 532, 124, hWnd, IDC_EDIT_LOG, WS_EX_CLIENTEDGE);
 
     // Status bar label
     g_app.hLblStatus = CreateCtrl(L"STATIC", L"状态: 就绪", SS_LEFTNOWORDWRAP,
-                                  16, 630, 548, 22, hWnd, IDC_LBL_STATUS);
+                                  16, 664, 548, 22, hWnd, IDC_LBL_STATUS);
 }
 
 void CollectComboItems(HWND hCombo, std::vector<std::wstring>& items) {
@@ -753,6 +800,7 @@ void RelayoutControlsForDpi(HWND hWnd) {
     if (!status_text.empty()) {
         SetWindowTextW(g_app.hLblStatus, status_text.c_str());
     }
+    RefreshWlanIpDisplay();
     InvalidateRect(hWnd, nullptr, TRUE);
 }
 
@@ -762,6 +810,14 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             g_app.hWnd = hWnd;
             CreateGuiControls(hWnd);
             InitTrayIcon(hWnd);
+            RefreshWlanIpDisplay();
+            SetTimer(hWnd, 1, 3000, nullptr);
+            return 0;
+
+        case WM_TIMER:
+            if (wParam == 1) {
+                RefreshWlanIpDisplay();
+            }
             return 0;
 
         case WM_GETDPISCALEDSIZE: {
@@ -863,6 +919,17 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 }).detach();
                 return 0;
             }
+            if (id == IDC_BTN_COPY_IP && code == BN_CLICKED) {
+                std::wstring ip = g_app.wlan_ip;
+                if (ip.empty()) {
+                    PostLog(L"[提示] 当前未获取到 WLAN IP，无法复制");
+                } else if (CopyTextToClipboard(hWnd, ip)) {
+                    PostLog(L"[复制] 已复制 WLAN IP: " + ip);
+                } else {
+                    PostLog(L"[错误] 复制 WLAN IP 到剪贴板失败");
+                }
+                return 0;
+            }
             if (id == IDC_BTN_CLEAR_LOG && code == BN_CLICKED) {
                 SetWindowTextW(g_app.hEditLog, L"");
                 return 0;
@@ -952,11 +1019,13 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 PostLog(L"[扫描] 扫描完成，共发现 " + std::to_wstring(pList->size()) + L" 个无线网络");
                 delete pList;
             }
+            RefreshWlanIpDisplay();
             return 0;
         }
 
         case WM_APP_OP_DONE: {
             EnableWindow(g_app.hBtnConnect, TRUE);
+            RefreshWlanIpDisplay();
             return 0;
         }
 
@@ -985,6 +1054,7 @@ LRESULT CALLBACK MainWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_DESTROY: {
             g_app.running = false;
             g_app.cv.notify_all();
+            KillTimer(hWnd, 1);
             RemoveTrayIcon();
             if (g_app.hFont) DeleteObject(g_app.hFont);
             if (g_app.hBoldFont) DeleteObject(g_app.hBoldFont);
@@ -1060,8 +1130,8 @@ int RunGuiApp(HINSTANCE hInstance, bool start_minimized) {
     }
     utils::AppendLogLine(L"[启动跟踪] 配置加载完成");
 
-    PostLog(L"[启动] AutoWiFi 已就绪 [Build 2026-12-25-r14 " AUTOWIFI_COMPILER_NAME
-            L": 新增无认证模式 + 密码不回显 + 高DPI缩放 + 默认深信服RC4], 配置文件路径: " +
+    PostLog(L"[启动] AutoWiFi 已就绪 [Build 2026-12-25-r15 " AUTOWIFI_COMPILER_NAME
+            L": WLAN IP显示+复制 + 无认证模式 + 密码不回显 + 高DPI缩放], 配置文件路径: " +
             config::GetConfigFilePath());
 
     // 先显示窗口，再启动后台线程（避免后台初始化期间窗口迟迟不出现）

@@ -45,6 +45,7 @@ if(WIN32)
         advapi32
         gdi32
         user32
+        iphlpapi
     )
 else()
     if(APPLE)
